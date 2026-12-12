@@ -48,6 +48,9 @@ These are the environment variables that you will either need to pass or define 
 | S3_BUCKET_ACCESS_KEY | The access key of the S3 credentials                    |
 | S3_BUCKET_SECRET_KEY | The secret key of the S3 credentials                    |
 | S3_BUCKET_NAME       | The name of the S3 bucket                               |
+| S3_BUCKET_REGION     | Optional. `auto` for Cloudflare R2. Defaults to the first part of the endpoint (`fsn1.your-objectstorage.com` -> `fsn1`) |
+
+The endpoint is given without `https://`, for Cloudflare R2 it is `<ACCOUNT_ID>.r2.cloudflarestorage.com`.
 
 
 

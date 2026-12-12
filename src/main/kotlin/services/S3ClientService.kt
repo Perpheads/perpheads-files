@@ -25,6 +25,7 @@ import software.amazon.awssdk.services.s3.model.GetObjectResponse
 import software.amazon.awssdk.services.s3.model.PutObjectRequest
 import java.io.File
 import java.net.URI
+import java.util.Optional
 
 @ApplicationScoped
 class S3ClientService(
@@ -36,12 +37,14 @@ class S3ClientService(
     secretKey: String,
     @param:ConfigProperty(name = "s3.bucket.name")
     private val bucketName: String,
+    @ConfigProperty(name = "s3.bucket.region")
+    region: Optional<String>,
 ) {
     private val bucketUrl = URI.create("https://$endpoint")
 
     private val s3Client = S3AsyncClient.builder()
         .endpointOverride(bucketUrl)
-        .region(Region.of(bucketUrl.host.substringBefore('.')))
+        .region(Region.of(region.orElse(bucketUrl.host.substringBefore('.'))))
         .credentialsProvider {
             AwsBasicCredentials.create(accessKey, secretKey)
         }
