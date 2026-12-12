@@ -26,6 +26,8 @@ class LocalDiskFileBackend(
         return storagePath / storageName
     }
 
+    fun getFile(data: FileData): File = data.getTargetPath().toFile()
+
     override suspend fun upload(data: FileData, file: File) {
         withContext(Dispatchers.IO) {
             file.copyTo(data.getTargetPath().toFile())

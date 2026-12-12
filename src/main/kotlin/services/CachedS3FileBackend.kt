@@ -17,6 +17,7 @@ import kotlinx.coroutines.sync.withLock
 import org.eclipse.microprofile.config.inject.ConfigProperty
 import org.slf4j.LoggerFactory
 import java.io.File
+import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 
@@ -34,6 +35,10 @@ class CachedS3FileBackend(
     private val fileSizeThreshold: Long,
     @param:ConfigProperty(name = "file.backend.cached.file_size_target")
     private val fileSizeTarget: Long,
+    @param:ConfigProperty(name = "file.backend.cached.upload_retry_initial_delay")
+    private val uploadRetryInitialDelay: Duration,
+    @param:ConfigProperty(name = "file.backend.cached.upload_retry_max_delay")
+    private val uploadRetryMaxDelay: Duration,
 ) : FileBackend {
 
     private val fileCoroutineScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
@@ -55,6 +60,7 @@ class CachedS3FileBackend(
         val fileData: FileData,
         var lastUsed: Instant,
         initialState: FileState = FileState.INITIALIZED,
+        pendingUpload: Boolean = false,
     ) : Comparable<Entry> {
         val mutex: Mutex = Mutex()
         override fun compareTo(other: Entry): Int {
@@ -63,6 +69,19 @@ class CachedS3FileBackend(
 
         var state: FileState = initialState
             private set
+
+        /**
+         * True while the file is only on disk and not in S3 yet. Such entries are only evicted when the file is
+         * deleted. Only ever changes from true to false, with the [mutex] locked.
+         */
+        @Volatile
+        var pendingUpload: Boolean = pendingUpload
+
+        /**
+         * Set by [delete] so that a background upload still running removes the file from S3 again afterwards.
+         * Must be accessed with the [mutex] locked!
+         */
+        var deleted: Boolean = false
 
         private val waitingCallbacks: MutableList<CompletableDeferred<Unit>> = mutableListOf()
 
@@ -123,6 +142,11 @@ class CachedS3FileBackend(
     private suspend fun doEviction(fileData: FileData) {
         while (true) {
             val entryAccess = getOrCreateEntryAndRunWithState(fileData) {
+                if (pendingUpload && !deleted) {
+                    // The disk copy is the only copy until the upload is done
+                    LOG.warn("Not evicting ${fileData.storageName}, it has not been uploaded to S3 yet")
+                    return
+                }
                 when (state) {
                     FileState.INITIALIZED -> {
                         // We just created this entry, so we can just mark it as evicted immediately
@@ -179,18 +203,59 @@ class CachedS3FileBackend(
     }
 
     override suspend fun delete(data: FileData): Boolean {
+        currentCache[data.fileId]?.runWithLock { deleted = true }
         val success = s3ClientService.deleteFile(data.storageName)
         evictFromCache(data)
         return success
     }
 
+    /**
+     * Stores the file in the disk cache and returns, the upload to S3 happens in the background (see [uploadUntilDone]).
+     * The pending upload is stored in the database, so it is resumed after a restart.
+     */
     override suspend fun upload(data: FileData, file: File) {
-        s3ClientService.uploadFile(file, data.storageName, data.mimeType)
-        diskBackend.upload(data, file) // Immediately make it available
-        fileCacheRepository.addFileToCache(data.fileId)
+        diskBackend.upload(data, file)
+        fileCacheRepository.addPendingUploadToCache(data.fileId)
+        val entry = Entry(data, Instant.now(), FileState.IN_CACHE, pendingUpload = true)
         currentCache.compute(data.fileId) { _, existingEntry ->
             if (existingEntry != null) error("File already requested before it was uploaded? This should never happen!")
-            Entry(data, Instant.now(), FileState.IN_CACHE)
+            entry
+        }
+        startBackgroundUpload(entry)
+    }
+
+    private fun startBackgroundUpload(entry: Entry) {
+        fileCoroutineScope.launch {
+            entry.uploadUntilDone()
+        }
+    }
+
+    /**
+     * Uploads the disk copy to S3, retrying with growing delays until it succeeds or the file is deleted.
+     * Stopping the application cancels it, the upload is then resumed on the next start.
+     */
+    private suspend fun Entry.uploadUntilDone() {
+        var retryDelay = uploadRetryInitialDelay
+        while (true) {
+            if (runWithLock { deleted }) return
+            try {
+                s3ClientService.uploadFile(diskBackend.getFile(fileData), fileData.storageName, fileData.mimeType)
+                if (runWithLock { deleted }) {
+                    // Deleted while uploading. The delete may have reached S3 before the upload did.
+                    s3ClientService.deleteFile(fileData.storageName)
+                    return
+                }
+                fileCacheRepository.markUploadComplete(fileData.fileId)
+                runWithLock { pendingUpload = false }
+                LOG.info("Uploaded ${fileData.storageName} to S3")
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                LOG.error("Uploading ${fileData.storageName} to S3 failed, retrying in $retryDelay", e)
+            }
+            delay(retryDelay.toMillis())
+            retryDelay = minOf(retryDelay.multipliedBy(2), uploadRetryMaxDelay)
         }
     }
 
@@ -285,11 +350,13 @@ class CachedS3FileBackend(
             return
         }
 
-        var currentCount = 0
-        var currentSize = 0L
+        // Files not uploaded to S3 yet are never evicted, but they still take up space in the cache
+        val (pendingUploads, evictable) = sortedValues.partition { it.pendingUpload }
+        var currentCount = pendingUploads.size
+        var currentSize = pendingUploads.sumOf { it.fileData.size }
 
         // We always evict error entries
-        val (errors, nonErrors) = sortedValues.partition { it.state == FileState.ERROR }
+        val (errors, nonErrors) = evictable.partition { it.state == FileState.ERROR }
 
         // The list is sorted by the last used time.
         // The elements at the start of the `entries` list are the _least_ recently used while the
@@ -329,13 +396,14 @@ class CachedS3FileBackend(
 
             for ((link, entry) in existingCacheData) {
                 val fileOnDisk = existingFiles[link]
-                if (fileOnDisk == null) {
-                    LOG.warn("File $link not found in disk, deleting from cache")
-                    fileIdsToRemoveFromCache.add(entry.file.fileId)
-                    continue
-                }
-                if (entry.file.size != fileOnDisk.length()) {
-                    LOG.warn("File $link corrupted on disk, deleting from cache and disk")
+                if (fileOnDisk == null || entry.file.size != fileOnDisk.length()) {
+                    if (entry.pendingUpload) {
+                        LOG.error("File $link was never uploaded to S3 and is missing or corrupted on disk, it is lost")
+                    } else if (fileOnDisk == null) {
+                        LOG.warn("File $link not found in disk, deleting from cache")
+                    } else {
+                        LOG.warn("File $link corrupted on disk, deleting from cache and disk")
+                    }
                     fileIdsToRemoveFromCache.add(entry.file.fileId)
                     continue
                 }
@@ -344,6 +412,7 @@ class CachedS3FileBackend(
                         fileData = entry.file,
                         lastUsed = entry.lastUsed,
                         initialState = FileState.IN_CACHE,
+                        pendingUpload = entry.pendingUpload,
                     )
                 )
             }
@@ -358,6 +427,12 @@ class CachedS3FileBackend(
 
             fileCacheRepository.removeFilesFromCache(fileIdsToRemoveFromCache)
             evictOld()
+
+            val pendingUploads = filesToKeepInCache.filter { it.pendingUpload }
+            if (pendingUploads.isNotEmpty()) {
+                LOG.info("Resuming ${pendingUploads.size} uploads to S3")
+                pendingUploads.forEach(::startBackgroundUpload)
+            }
         }
     }
 

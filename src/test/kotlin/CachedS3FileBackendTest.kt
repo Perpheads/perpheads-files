@@ -13,6 +13,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
+import java.io.File
+import java.io.IOException
+import java.time.Duration
 import java.time.Instant
 
 @Suppress("UnusedFlow")
@@ -40,7 +43,17 @@ class CachedS3FileBackendTest : WordSpec({
             fileCountTarget = countTarget,
             fileSizeThreshold = sizeThreshold,
             fileSizeTarget = sizeTarget,
+            uploadRetryInitialDelay = Duration.ofMillis(10),
+            uploadRetryMaxDelay = Duration.ofMillis(40),
         )
+    }
+
+    /** Mocks everything [CachedS3FileBackend.upload] needs, except the S3 upload itself. */
+    fun mockUploadToCache(file: FileData) {
+        coEvery { diskBackend.upload(file, any()) } just runs
+        every { diskBackend.getFile(file) } returns File(file.storageName)
+        coEvery { fileCacheRepository.addPendingUploadToCache(file.fileId) } just runs
+        coEvery { fileCacheRepository.markUploadComplete(file.fileId) } just runs
     }
 
     var fileCounter = 1
@@ -162,6 +175,113 @@ class CachedS3FileBackendTest : WordSpec({
                 cache.sendFile(file, 0, 1000, httpResponse)
             }
             confirmVerified()
+        }
+    }
+
+    "The upload method" should {
+        "return before the S3 upload finishes and finish it in the background" {
+            val file = getFileData()
+            val cache = createCache()
+            mockUploadToCache(file)
+            val s3UploadDone = CompletableDeferred<Unit>()
+            coEvery { s3ClientService.uploadFile(any(), file.storageName, file.mimeType) } coAnswers {
+                s3UploadDone.await()
+            }
+
+            cache.upload(file, File("upload.tmp"))
+
+            coVerify(exactly = 1) {
+                diskBackend.upload(file, any())
+                fileCacheRepository.addPendingUploadToCache(file.fileId)
+            }
+            coVerify(exactly = 0) { fileCacheRepository.markUploadComplete(any()) }
+
+            s3UploadDone.complete(Unit)
+            coVerify(timeout = 2000, exactly = 1) { fileCacheRepository.markUploadComplete(file.fileId) }
+        }
+
+        "serve the file from disk while it is still being uploaded" {
+            val file = getFileData()
+            val cache = createCache()
+            mockUploadToCache(file)
+            val s3UploadDone = CompletableDeferred<Unit>()
+            coEvery { s3ClientService.uploadFile(any(), file.storageName, file.mimeType) } coAnswers {
+                s3UploadDone.await()
+            }
+            coEvery { fileCacheRepository.markFileAsUsed(file.fileId) } just runs
+            coEvery { diskBackend.sendFile(file, any(), any(), httpResponse) } just runs
+
+            cache.upload(file, File("upload.tmp"))
+            cache.sendFile(file, 0, 1000, httpResponse)
+
+            coVerify(exactly = 1) { diskBackend.sendFile(file, 0, 1000, httpResponse) }
+            coVerify(exactly = 0) { s3ClientService.getFile(any()) }
+            s3UploadDone.complete(Unit)
+        }
+
+        "retry failed S3 uploads until they succeed" {
+            val file = getFileData()
+            val cache = createCache()
+            mockUploadToCache(file)
+            var attempts = 0
+            coEvery { s3ClientService.uploadFile(any(), file.storageName, file.mimeType) } coAnswers {
+                attempts++
+                if (attempts < 3) throw IOException("S3 unavailable")
+            }
+
+            cache.upload(file, File("upload.tmp"))
+
+            coVerify(timeout = 2000, exactly = 1) { fileCacheRepository.markUploadComplete(file.fileId) }
+            coVerify(exactly = 3) { s3ClientService.uploadFile(any(), file.storageName, file.mimeType) }
+        }
+
+        "never evict a file that is not in S3 yet" {
+            val file = getFileData()
+            val cache = createCache(countTarget = 0, countThreshold = 0, sizeTarget = 0, sizeThreshold = 0)
+            mockUploadToCache(file)
+            val s3UploadDone = CompletableDeferred<Unit>()
+            coEvery { s3ClientService.uploadFile(any(), file.storageName, file.mimeType) } coAnswers {
+                s3UploadDone.await()
+            }
+
+            cache.upload(file, File("upload.tmp"))
+            cache.evictOld()
+            cache.evictFromCache(file)
+
+            coVerify(exactly = 0) {
+                diskBackend.delete(any())
+                fileCacheRepository.removeFilesFromCache(any())
+            }
+            s3UploadDone.complete(Unit)
+        }
+
+        "remove a file deleted during its upload from S3 once the upload finishes" {
+            val file = getFileData()
+            val cache = createCache()
+            mockUploadToCache(file)
+            val s3UploadStarted = CompletableDeferred<Unit>()
+            val s3UploadDone = CompletableDeferred<Unit>()
+            coEvery { s3ClientService.uploadFile(any(), file.storageName, file.mimeType) } coAnswers {
+                s3UploadStarted.complete(Unit)
+                s3UploadDone.await()
+            }
+            coEvery { s3ClientService.deleteFile(file.storageName) } returns true
+            coEvery { diskBackend.delete(file) } returns true
+            coEvery { fileCacheRepository.removeFilesFromCache(listOf(file.fileId)) } just runs
+
+            cache.upload(file, File("upload.tmp"))
+            s3UploadStarted.await()
+            cache.delete(file)
+
+            coVerify(exactly = 1) {
+                diskBackend.delete(file)
+                fileCacheRepository.removeFilesFromCache(listOf(file.fileId))
+            }
+
+            s3UploadDone.complete(Unit)
+            // Once by delete, once more after the upload that finished later
+            coVerify(timeout = 2000, exactly = 2) { s3ClientService.deleteFile(file.storageName) }
+            coVerify(exactly = 0) { fileCacheRepository.markUploadComplete(any()) }
         }
     }
 

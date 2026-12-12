@@ -8,4 +8,5 @@
     https://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
 
     <include file="0001_initial_schema.xml" relativeToChangelogFile="true"/>
+    <include file="0002_pending_uploads.xml" relativeToChangelogFile="true"/>
 </databaseChangeLog>

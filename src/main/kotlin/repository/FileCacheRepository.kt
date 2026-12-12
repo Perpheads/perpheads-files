@@ -11,7 +11,7 @@ import java.time.Instant
 
 @ApplicationScoped
 class FileCacheRepository : AbstractRepository() {
-    class FileCacheEntry(val file: FileData, val lastUsed: Instant)
+    class FileCacheEntry(val file: FileData, val lastUsed: Instant, val pendingUpload: Boolean)
 
     suspend fun addFileToCache(fileId: Int) {
         dsl().insertInto(FILE_CACHE)
@@ -19,6 +19,21 @@ class FileCacheRepository : AbstractRepository() {
             .set(FILE_CACHE.LAST_USED, DSL.currentInstant())
             .onDuplicateKeyUpdate()
             .set(FILE_CACHE.LAST_USED, DSL.currentInstant())
+            .awaitSingle()
+    }
+
+    suspend fun addPendingUploadToCache(fileId: Int) {
+        dsl().insertInto(FILE_CACHE)
+            .set(FILE_CACHE.FILE_ID, fileId)
+            .set(FILE_CACHE.LAST_USED, DSL.currentInstant())
+            .set(FILE_CACHE.PENDING_UPLOAD, true)
+            .awaitSingle()
+    }
+
+    suspend fun markUploadComplete(fileId: Int) {
+        dsl().update(FILE_CACHE)
+            .set(FILE_CACHE.PENDING_UPLOAD, false)
+            .where(FILE_CACHE.FILE_ID.eq(fileId))
             .awaitSingle()
     }
 
@@ -43,7 +58,8 @@ class FileCacheRepository : AbstractRepository() {
             .awaitFlow {
                 FileCacheEntry(
                     file = it.into(FileData::class.java),
-                    lastUsed = it[FILE_CACHE.LAST_USED]!!
+                    lastUsed = it[FILE_CACHE.LAST_USED]!!,
+                    pendingUpload = it[FILE_CACHE.PENDING_UPLOAD]!!,
                 )
             }
     }
